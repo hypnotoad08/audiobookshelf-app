@@ -1,16 +1,19 @@
 package com.audiobookshelf.app.player.media3
 
 import android.content.Context
+import com.audiobookshelf.app.data.MediaProgress
 import com.audiobookshelf.app.data.PlayItemRequestPayload
 import com.audiobookshelf.app.data.PlaybackSession
 import com.audiobookshelf.app.data.Podcast
 import com.audiobookshelf.app.data.isNewerThanLocalProgress
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.media.MediaManager
+import com.audiobookshelf.app.plugins.AbsLogger
 import com.audiobookshelf.app.server.ApiHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * A long pause may mean progress moved elsewhere (another device,
@@ -34,7 +37,9 @@ class PlaybackLifecycleHandler(
   private val closePlayback: () -> Unit
 ) {
   companion object {
+    private const val TAG = "PlaybackLifecycleHandler"
     private const val PAUSE_LEN_BEFORE_RECHECK_MS = 30_000L
+    private const val OWN_SYNC_MARGIN_MS = 5_000L
   }
 
   fun handlePlaybackEnded(session: PlaybackSession) {
@@ -114,13 +119,66 @@ class PlaybackLifecycleHandler(
   }
 
   private fun recheckServerSession(session: PlaybackSession, seekBackTimeMs: Long) {
-    apiHandler.getPlaybackSession(session.id) {
-      if (it == null) {
+    apiHandler.getPlaybackSession(session.id) { serverSession ->
+      if (serverSession == null) {
         onMain { startNewSessionFromServer(session) }
-      } else if (seekBackTimeMs > 0) {
-        onMain { seekBackwardWithinSession(seekBackTimeMs, session) }
+        return@getPlaybackSession
+      }
+
+      val libraryItemId = session.libraryItemId
+      val serverConfig = DeviceManager.getServerConnectionConfig(session.serverConnectionConfigId)
+      if (libraryItemId == null || serverConfig == null) {
+        if (seekBackTimeMs > 0) {
+          onMain { seekBackwardWithinSession(seekBackTimeMs, session) }
+        }
+        return@getPlaybackSession
+      }
+
+      // The session staying open says nothing about where the book is: another device may have
+      // moved the progress through a session of its own.
+      apiHandler.getMediaProgress(libraryItemId, session.episodeId, serverConfig) { mediaProgress ->
+        val movedElsewhere =
+          mediaProgress != null && progressMovedElsewhere(session, serverSession, mediaProgress)
+        onMain {
+          if (mediaProgress != null && movedElsewhere) {
+            AbsLogger.info(
+              TAG,
+              "recheckServerSession: Progress moved on another device, resuming at " +
+                "${mediaProgress.currentTime} instead of ${session.currentTime} " +
+                "(title: \"${session.displayTitle}\") (session id: ${session.id})"
+            )
+            session.currentTime = mediaProgress.currentTime
+            seekToSessionPosition(session)
+          }
+          if (seekBackTimeMs > 0) {
+            seekBackwardWithinSession(seekBackTimeMs, session)
+          }
+          if (movedElsewhere) {
+            resumeProgressSync(session)
+          }
+        }
       }
     }
+  }
+
+  private fun progressMovedElsewhere(
+    session: PlaybackSession,
+    serverSession: PlaybackSession,
+    mediaProgress: MediaProgress
+  ): Boolean {
+    if (mediaProgress.isFinished) return false
+    if (abs(mediaProgress.currentTime - session.currentTime) <= 1.0) return false
+
+    // The stored copy is dropped once a sync arrives, so finding one means the server never saw
+    // where this session stopped and only the phone's own timestamp can be compared.
+    val hasUnsyncedProgress =
+      DeviceManager.dbManager.getPlaybackSessions().any { it.id == session.id }
+    if (hasUnsyncedProgress) {
+      return mediaProgress.isNewerThanLocalProgress(session.updatedAt)
+    }
+    // Both timestamps are the server's, so the phone's clock does not matter. A sync writes the
+    // progress just after the session, hence the margin.
+    return mediaProgress.lastUpdate > serverSession.updatedAt + OWN_SYNC_MARGIN_MS
   }
 
   private fun calcPauseSeekBackTime(pauseDuration: Long): Long {
